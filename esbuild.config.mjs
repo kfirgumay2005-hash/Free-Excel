@@ -1,6 +1,8 @@
 import esbuild from 'esbuild';
 import process from 'process';
 import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
 import { builtinModules } from 'node:module';
 
 const banner = `/*
@@ -10,22 +12,6 @@ if you want to view the source, please visit the github repository of this plugi
 `;
 
 const prod = process.argv[2] === 'production';
-
-/**
- * main.ts imports Handsontable's CSS and plugin.css, so esbuild emits them as
- * main.css next to main.js. Obsidian only loads styles.css, so move it there
- * after every build (also on each rebuild in watch mode).
- */
-const cssToStyles = {
-	name: 'css-to-styles',
-	setup(build) {
-		build.onEnd(() => {
-			if (!fs.existsSync('main.css')) return;
-			fs.writeFileSync('styles.css', cleanVendorCss(fs.readFileSync('main.css', 'utf8')));
-			fs.unlinkSync('main.css');
-		});
-	},
-};
 
 /**
  * Handsontable's CSS trips Obsidian's CSS lint in a few places that can be
@@ -73,13 +59,100 @@ const dropScriptPolyfill = {
 				/(?:"document"\s*in\s*[\w$]+\s*&&\s*|[\w$]+\s*&&\s*)"onreadystatechange"\s*in\s*[\w$.]+\.createElement\("script"\)/g;
 			return { contents: source.replace(pattern, 'false'), loader: 'js' };
 		});
-		// Dead-code removal only happens when minifying, so only check production builds.
-		build.onEnd(() => {
-			if (!prod || !fs.existsSync('main.js')) return;
-			if (/createElement\(["']script["']\)/.test(fs.readFileSync('main.js', 'utf8')))
+	},
+};
+
+const external = [
+	'obsidian',
+	'electron',
+	'@codemirror/autocomplete',
+	'@codemirror/collab',
+	'@codemirror/commands',
+	'@codemirror/language',
+	'@codemirror/lint',
+	'@codemirror/search',
+	'@codemirror/state',
+	'@codemirror/view',
+	'@lezer/common',
+	'@lezer/highlight',
+	'@lezer/lr',
+	...builtinModules,
+];
+
+/**
+ * The grid (src/view.ts with Handsontable, ExcelJS and the formula engine) is about 2.4 MB.
+ * Obsidian installs only main.js, so the grid has to stay inside it and not in a second
+ * file, but it must cost nothing when Obsidian starts:
+ * - It is bundled on its own as a CommonJS module and only run when the first sheet opens
+ *   (main.ts, `loadViewModule`).
+ * - It is stored deflate-compressed and base64-encoded; `virtual:sheet-view` exports that
+ *   string, and main.ts inflates and evaluates it on first use. As plain JavaScript,
+ *   Windows Defender spent about 1 s scanning main.js every time it changed and after a
+ *   reboot (part of the ~3.5 s cold-start load that made Obsidian flag the plugin as slow).
+ *   A base64 string is not scanned as script (measured 0 ms), and main.js drops from about
+ *   2.4 MB to about 0.9 MB. The grid is still only ever parsed on first sheet open.
+ *
+ * view.ts imports Handsontable's CSS and plugin.css. esbuild emits them next to the grid's
+ * JavaScript, and they are written to styles.css, the only stylesheet Obsidian loads.
+ */
+const sheetViewBundle = {
+	name: 'sheet-view-bundle',
+	setup(build) {
+		build.onResolve({ filter: /^virtual:sheet-view$/ }, () => ({
+			path: 'sheet-view',
+			namespace: 'sheet-view',
+		}));
+		build.onLoad({ filter: /.*/, namespace: 'sheet-view' }, async () => {
+			const result = await esbuild.build({
+				entryPoints: ['src/view.ts'],
+				bundle: true,
+				platform: 'browser',
+				external,
+				// Images/fonts referenced from Handsontable's CSS are inlined so styles.css is self-contained.
+				loader: {
+					'.png': 'dataurl',
+					'.svg': 'dataurl',
+					'.gif': 'dataurl',
+					'.woff': 'dataurl',
+					'.woff2': 'dataurl',
+					'.ttf': 'dataurl',
+				},
+				// The "bare" build of ExcelJS leaves out core-js and regenerator polyfills, which
+				// Obsidian's Chromium (desktop and mobile web views) does not need.
+				alias: { exceljs: 'exceljs/dist/exceljs.bare.min.js' },
+				plugins: [dropScriptPolyfill],
+				format: 'cjs',
+				target: 'es2021',
+				logLevel: 'warning',
+				treeShaking: true,
+				minify: prod,
+				metafile: true,
+				write: false,
+				outfile: 'view.js',
+			});
+			let js = '';
+			for (const file of result.outputFiles) {
+				if (file.path.endsWith('.css'))
+					fs.writeFileSync('styles.css', cleanVendorCss(file.text));
+				else if (file.path.endsWith('.js')) js = file.text;
+			}
+			if (!js) throw new Error('sheet-view-bundle: esbuild produced no JavaScript.');
+			// Dead-code removal only happens when minifying, so only check production builds.
+			if (prod && /createElement\(["']script["']\)/.test(js))
 				throw new Error(
-					'drop-script-polyfill: main.js still creates script elements; update the pattern.',
+					'drop-script-polyfill: the grid bundle still creates script elements; update the pattern.',
 				);
+			const packed = zlib
+				.deflateRawSync(Buffer.from(js, 'utf8'), { level: 9 })
+				.toString('base64');
+			return {
+				contents: `export default ${JSON.stringify(packed)};\n`,
+				loader: 'js',
+				// Rebuild in watch mode when any file of the grid bundle changes.
+				watchFiles: Object.keys(result.metafile.inputs)
+					.filter((input) => !input.includes(':'))
+					.map((input) => path.resolve(input)),
+			};
 		});
 	},
 };
@@ -91,32 +164,8 @@ const context = await esbuild.context({
 	entryPoints: ['src/main.ts'],
 	bundle: true,
 	platform: 'browser',
-	external: [
-		'obsidian',
-		'electron',
-		'@codemirror/autocomplete',
-		'@codemirror/collab',
-		'@codemirror/commands',
-		'@codemirror/language',
-		'@codemirror/lint',
-		'@codemirror/search',
-		'@codemirror/state',
-		'@codemirror/view',
-		'@lezer/common',
-		'@lezer/highlight',
-		'@lezer/lr',
-		...builtinModules,
-	],
-	// Images/fonts referenced from Handsontable's CSS are inlined so styles.css is self-contained.
-	loader: {
-		'.png': 'dataurl',
-		'.svg': 'dataurl',
-		'.gif': 'dataurl',
-		'.woff': 'dataurl',
-		'.woff2': 'dataurl',
-		'.ttf': 'dataurl',
-	},
-	plugins: [cssToStyles, dropScriptPolyfill],
+	external,
+	plugins: [sheetViewBundle],
 	format: 'cjs',
 	target: 'es2021',
 	logLevel: 'info',

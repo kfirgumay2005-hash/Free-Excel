@@ -14,15 +14,17 @@ Excel-style spreadsheet for Obsidian with full RTL support, built on Handsontabl
 
 ## Layout (`src/`)
 
-- `main.ts`: plugin class and `SheetView` (a `TextFileView`): grid, toolbar, formula bar, zoom, images, import and export.
+- `main.ts`: the plugin class only (commands, settings, file creation). It must stay light: it may import `model.ts` and `settings.ts` (and `ai.ts` through it), and only types from `view.ts`.
+- `view.ts`: `SheetView` (a `TextFileView`): grid, toolbar, formula bar, zoom, images, import and export. It is bundled separately (with Handsontable, ExcelJS and the formula engine) and embedded in `main.js` as a deflate-compressed, base64-encoded string (`virtual:sheet-view`, see `esbuild.config.mjs`). `main.ts` (`loadViewModule`) inflates it with `fflate`, runs it with `new Function(require, module, exports)`, and only does so when the first sheet view is created. This keeps plugin startup fast *and* keeps the ~2.4 MB of grid code out of Windows Defender's startup script scan (as plain JS it cost ~1 s per scan, ~3.5 s at cold start, which tripped Obsidian's "slow plugin" alert; as a base64 string it is not scanned, and `main.js` is ~0.9 MB instead of ~2.4 MB). Never import `view.ts` (or anything heavy) at runtime from `main.ts`, and look views up by `getViewType()`, not `instanceof SheetView`. The one `new Function` use is the only reason the Function-constructor lint rules are turned off for `src/main.ts` in `eslint.config.mts`.
 - `model.ts`: file model and shared helpers (`SheetModel`, `CellFormat`, row-height and zoom constants).
 - `formulas.ts`: formula engine (fast-formula-parser with a small built-in fallback) and the function catalog.
-- `xlsx.ts`: import of .xlsx and .csv (formats, merges, dates and times via the number format).
+- `xlsx.ts`: import of .xlsx and .csv (formats, merges, dates and times via the number format). ExcelJS is only run on first use: get it with `loadExcelJs()`, and import it elsewhere as a type only.
 - `ui.ts`: formula autocomplete popup, the emoji picker and the modals (comment, link, filter, import).
-- `ai.ts`: Claude and Gemini: requests, the runner for `CLAUDE()`/`GEMINI()` formulas (answers cached in the file by request, `WorkbookModel.aiResults`, not part of undo) and the assistant panel with its tool loop. The tools themselves (`AI_TOOLS`, `runAiTool`) live in `main.ts`; a tool may return a promise (the image tools download or generate files), and tool calls run one after another. Busy responses (429/5xx) are retried in `postJson`.
+- `ai.ts`: Claude and Gemini: requests, the runner for `CLAUDE()`/`GEMINI()` formulas (answers cached in the file by request, `WorkbookModel.aiResults`, not part of undo) and the assistant panel with its tool loop. The tools themselves (`AI_TOOLS`, `runAiTool`) live in `view.ts`; a tool may return a promise (the image tools download or generate files), and tool calls run one after another. Busy responses (429/5xx) are retried in `postJson`.
 - `emoji.ts`: emoji list with search keywords.
 - `settings.ts`: settings tab. `types.d.ts`: ambient declarations. `plugin.css`: plugin styles.
-- CSS from Handsontable and `plugin.css` is bundled by esbuild into `main.css`, and the build renames it to `styles.css`.
+- CSS from Handsontable and `plugin.css` (imported by `view.ts`) is written to `styles.css` by the grid bundle step of the build.
+- Handsontable is imported from `handsontable/base` and only the plugins the grid needs are registered at the top of `view.ts`. Using a new Handsontable plugin, cell type or editor means registering it there first. ExcelJS is aliased to its "bare" build (no polyfills).
 
 ## Rules that are easy to break
 

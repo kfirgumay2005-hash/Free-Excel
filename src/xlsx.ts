@@ -1,5 +1,19 @@
-import ExcelJS from 'exceljs';
+/* global require -- esbuild turns require('exceljs') into a call into the bundle */
+import type ExcelJS from 'exceljs';
 import { CellFormat, MergeInfo, Scalar, key } from './model';
+
+let excelJs: typeof ExcelJS | null = null;
+
+/**
+ * ExcelJS, run the first time a file is imported or exported and not when the grid code
+ * loads (it takes about a third of the time a first sheet needs to open). esbuild bundles
+ * a CommonJS `require` so that the module runs at the call.
+ */
+export function loadExcelJs(): typeof ExcelJS {
+	// eslint-disable-next-line @typescript-eslint/no-require-imports -- loaded on first use
+	excelJs ??= require('exceljs') as typeof ExcelJS;
+	return excelJs;
+}
 
 /** Data read from an external file, positioned relative to its own top-left cell. */
 export interface ImportedSheet {
@@ -459,7 +473,7 @@ function columnLettersToIndex(letters: string): number {
 
 /** Reads the first worksheet of an .xlsx file. */
 export async function parseXlsx(buffer: ArrayBuffer): Promise<ImportedSheet> {
-	const wb = new ExcelJS.Workbook();
+	const wb = new (loadExcelJs().Workbook)();
 	await wb.xlsx.load(buffer);
 	const ws = wb.worksheets[0];
 	if (!ws) throw new Error('The workbook has no worksheets.');

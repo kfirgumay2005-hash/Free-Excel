@@ -1,6 +1,11 @@
 import { getLanguage } from 'obsidian';
 import type { PluginSettings } from './settings';
 
+export const VIEW_TYPE = 'rtl-spreadsheet-view';
+export const SHEET_EXT = 'sheet';
+/** Used automatically when another plugin already owns the .sheet extension. */
+export const FALLBACK_SHEET_EXT = 'rtlsheet';
+
 export type Scalar = string | number | boolean | null;
 
 export const NUMERIC_RE = /^-?(0|[1-9]\d*)(\.\d+)?$/;
